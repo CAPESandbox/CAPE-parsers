@@ -13,6 +13,7 @@ import re
 import struct
 
 import pefile
+from Cryptodome.Cipher import ARC4
 
 DESCRIPTION = "DarkCloud configuration parser"
 AUTHOR = "BinaryBear"
@@ -28,6 +29,10 @@ TOKEN_RE = re.compile(r"^\d{6,12}:[A-Za-z0-9_-]{30,45}$")
 CHAT_RE = re.compile(r"^-?\d{5,20}$")
 URL_RE = re.compile(r"^https?://[^\s\"'<>]+$", re.I)
 HEX_RE = re.compile(r"^[0-9A-F]+$")
+WIDE_STR_RE = re.compile(rb"(?:[\x20-\x7e]\x00)+")
+WIDE_STRINGS_RE = re.compile(rb"(?:[\x20-\x7e]\x00){2,}")
+IMM_OP_RE = re.compile(rb"[\x68\xb8-\xbf]")
+MSVBVM60_RE = re.compile(rb"msvbvm60\.dll", re.I)
 
 # Strings that are protocol/format markers, not configuration values.
 CONFIG_MARKERS = {
@@ -85,13 +90,19 @@ PLAINTEXT_FIELDS = {"SMTP": 4, "Telegram": 2, "FTP": 3, "HTTP": 1}
 
 def _wide_strings(data: bytes) -> list[tuple[int, str]]:
     """Return (file offset, value) for printable UTF-16LE strings."""
-    return [(match.start(), match.group(0).decode("utf-16-le")) for match in re.finditer(rb"(?:[\x20-\x7e]\x00){2,}", data)]
+    return [(match.start(), match.group(0).decode("utf-16-le")) for match in WIDE_STRINGS_RE.finditer(data)]
 
 
-def _sections(pe: pefile.PE) -> list[tuple]:
+def _sections(pe: pefile.PE, data_len: int) -> list[tuple]:
     base = pe.OPTIONAL_HEADER.ImageBase
     return [
-        (base + s.VirtualAddress, s.PointerToRawData, len(s.get_data()), bool(s.Characteristics & 0x20000000)) for s in pe.sections
+        (
+            base + s.VirtualAddress,
+            s.PointerToRawData,
+            min(s.SizeOfRawData, max(0, data_len - s.PointerToRawData)),
+            bool(s.Characteristics & 0x20000000),
+        )
+        for s in pe.sections
     ]
 
 
@@ -108,33 +119,12 @@ def _string_at_va(data: bytes, sections: list[tuple], va: int) -> str | None:
     offset = _locate(sections, va, True)
     if offset is None:
         return None
-    match = re.match(rb"(?:[\x20-\x7e]\x00)+", data[offset:])
+    match = WIDE_STR_RE.match(data, offset)
     return match.group(0).decode("utf-16-le") if match else None
 
 
 def _va_of(sections: list[tuple], offset: int) -> int | None:
     return _locate(sections, offset, False)
-
-
-def _code_refs(data: bytes, sections: list[tuple], va: int | None) -> list[int]:
-    """Return instruction addresses that load ``va`` as an immediate."""
-    if va is None:
-        return []
-    needle = struct.pack("<I", va)
-    refs = []
-    for sec_va, raw, size, executable in sections:
-        if not executable:
-            continue
-        blob = data[raw : raw + size]
-        start = 0
-        while True:
-            index = blob.find(needle, start)
-            if index < 0:
-                break
-            start = index + 1
-            if index >= 1 and (blob[index - 1] == 0x68 or 0xB8 <= blob[index - 1] <= 0xBF):
-                refs.append(sec_va + index - 1)
-    return refs
 
 
 def _is_ciphertext(value: str) -> bool:
@@ -187,8 +177,9 @@ def _find_port(data: bytes, start: int) -> int | None:
         port = struct.unpack("<I", match.group(2))[0]
         if not 1 <= port <= 65535:
             continue
+        tail = window[match.end() :]
         lea_push = rb"\x8d[\x45\x4d\x55\x5d\x65\x6d\x75\x7d]" + re.escape(disp) + rb"[\x50-\x57]"
-        if re.search(lea_push, window, re.S) or re.search(rb"\xff\x75" + re.escape(disp), window, re.S):
+        if re.search(lea_push, tail, re.S) or re.search(rb"\xff\x75" + re.escape(disp), tail, re.S):
             return port
     return None
 
@@ -203,9 +194,12 @@ def _block_pattern(line: int) -> bytes:
     """
     prefix = rb"(?:\x66\x83\x7d.\xff|\x66\x81\x7d....\xff\xff)"
     jump = rb"(?:\x0f.....|\x75.)"
-    line_load = rb"\xc7.." + bytes([line]) + rb"\x00\x00\x00"
+    line_load = rb"\xc7.." + re.escape(bytes([line])) + rb"\x00\x00\x00"
     first_load = rb"\xba(....)\x8d..\xff....."
     return prefix + jump + line_load + first_load + rb"[\xc7\x8d]"
+
+
+BLOCK_PATTERNS = {kind: re.compile(_block_pattern(line), re.S) for kind, line in BLOCKS.items()}
 
 
 def _collect_refs(data: bytes, sections: list[tuple], start: int, limit: int) -> list[tuple[int, int, str]]:
@@ -236,8 +230,6 @@ def _decode_block(kind: str, refs: list[tuple[int, int, str]], data: bytes) -> d
         port = _find_port(data, refs[3][0] + 5)
         if not (_valid_email(receiver) and _valid_email(username) and _valid_password(password) and _valid_host(host)):
             return None
-        if port is not None and not 1 <= port <= 65535:
-            port = None
         raw = {
             "Type": "SMTP",
             "Host": host,
@@ -272,32 +264,58 @@ def _decode_block(kind: str, refs: list[tuple[int, int, str]], data: bytes) -> d
     url = values[0]
     if not URL_RE.match(url) or any(marker in url.lower() for marker in BENIGN_URL_MARKERS):
         return None
-    return {"CNCs": [url], "raw": {"Type": "HTTP", "Gate URL": url}, "config_url_type": "direct"}
+    return {"CNCs": [url], "raw": {"Type": "HTTP", "Gate URL": url}}
 
 
 def _extract_code_blocks(data: bytes, sections: list[tuple]) -> dict:
     """Scan executable sections for the four VB6 exfiltration blocks."""
     config: dict = {}
-    for kind, line in BLOCKS.items():
-        pattern = re.compile(_block_pattern(line), re.S)
+    for kind, pattern in BLOCK_PATTERNS.items():
+        limit = PLAINTEXT_FIELDS[kind]
         for _va, raw, size, executable in sections:
             if not executable:
                 continue
             start = raw
             end = start + size
             for match in pattern.finditer(data, start, end):
-                limit = PLAINTEXT_FIELDS[kind] + 2
                 refs = _collect_refs(data, sections, match.start(1) - 1, limit)
                 if not refs:
                     continue
                 block = _decode_block(kind, refs, data)
-                if block and kind not in config:
+                if block:
                     config[kind] = block
+                    break
+            if kind in config:
+                break
     return config
 
 
 def _ref_map(data: bytes, sections: list[tuple], entries: list[tuple[int, str]]) -> dict[int, list[int]]:
-    return {offset: _code_refs(data, sections, _va_of(sections, offset)) for offset, _value in entries}
+    """Map each string file offset to executable instruction VAs loading its VA."""
+    result: dict[int, list[int]] = {}
+    va_to_offsets: dict[int, list[int]] = {}
+    for offset, _value in entries:
+        if offset in result:
+            continue
+        result[offset] = []
+        va = _va_of(sections, offset)
+        if va is not None and 0 <= va <= 0xFFFFFFFF:
+            va_to_offsets.setdefault(va, []).append(offset)
+    if not va_to_offsets:
+        return result
+    for sec_va, raw, size, executable in sections:
+        if not executable or size < 5:
+            continue
+        end = raw + size - 4
+        for match in IMM_OP_RE.finditer(data, raw, end):
+            pos = match.start()
+            imm = struct.unpack_from("<I", data, pos + 1)[0]
+            offsets = va_to_offsets.get(imm)
+            if offsets is not None:
+                ref_va = sec_va + (pos - raw)
+                for offset in offsets:
+                    result[offset].append(ref_va)
+    return result
 
 
 def _refs_in_order(first: list[int], second: list[int], window: int) -> bool:
@@ -307,7 +325,7 @@ def _refs_in_order(first: list[int], second: list[int], window: int) -> bool:
 
 def _extract_xor_config(data: bytes, sections: list[tuple], strings: list[tuple[int, str]]) -> dict:
     """Find XOR-encrypted SMTP/Telegram config by code shape; omit unverified fields."""
-    if b"MSVBVM60.DLL" not in data or not any(marker.encode("utf-16-le") in data for marker in ("DC-KL", "DC-SC", "DC-Creds")):
+    if not MSVBVM60_RE.search(data) or not any(marker.encode("utf-16-le") in data for marker in ("DC-KL", "DC-SC", "DC-Creds")):
         return {}
     hexes = [
         (offset, value) for offset, value in strings if 4 <= len(value) <= 512 and len(value) % 2 == 0 and _is_ciphertext(value)
@@ -317,11 +335,19 @@ def _extract_xor_config(data: bytes, sections: list[tuple], strings: list[tuple[
         for offset, value in strings
         if 6 <= len(value) <= 64 and all(0x20 <= ord(char) <= 0x7E for char in value) and any(char.isalpha() for char in value)
     ]
+    if not hexes or not keys:
+        return {}
     refs = _ref_map(data, sections, hexes + keys)
     for first_offset, first_hex in hexes:
+        if len(first_hex) < 12:
+            continue
         first_refs = refs[first_offset]
+        if not first_refs:
+            continue
         for key_offset, key in keys:
             key_refs = refs[key_offset]
+            if not key_refs:
+                continue
             valid_key_refs = [key_ref for key_ref in key_refs if _refs_in_order(first_refs, [key_ref], 0x200)]
             if not valid_key_refs:
                 continue
@@ -329,7 +355,9 @@ def _extract_xor_config(data: bytes, sections: list[tuple], strings: list[tuple[
                 first_plain = _xor_decrypt(first_hex, key)
             except ValueError:
                 continue
-            if not (EMAIL_RE.match(first_plain) or TOKEN_RE.match(first_plain)):
+            is_email = _valid_email(first_plain)
+            is_token = not is_email and bool(TOKEN_RE.match(first_plain))
+            if not (is_email or is_token):
                 continue
             for second_offset, second_hex in hexes:
                 if not _refs_in_order(valid_key_refs, refs[second_offset], 0x2000):
@@ -338,7 +366,7 @@ def _extract_xor_config(data: bytes, sections: list[tuple], strings: list[tuple[
                     second_plain = _xor_decrypt(second_hex, key)
                 except ValueError:
                     continue
-                if EMAIL_RE.match(first_plain) and _valid_host(second_plain):
+                if is_email and _valid_host(second_plain):
                     domain = first_plain.rsplit("@", 1)[1].lower()
                     host = second_plain.lower()
                     if host == domain or host.endswith("." + domain) or domain.endswith("." + host):
@@ -346,7 +374,7 @@ def _extract_xor_config(data: bytes, sections: list[tuple], strings: list[tuple[
                         if len(first_refs) >= 2:
                             raw["To Address"] = first_plain
                         return {"CNCs": [f"smtp://{second_plain}"], "raw": raw}
-                if TOKEN_RE.match(first_plain) and CHAT_RE.match(second_plain):
+                if is_token and CHAT_RE.match(second_plain):
                     return {
                         "CNCs": [f"https://api.telegram.org/bot{first_plain}/sendMessage?chat_id={second_plain}"],
                         "raw": {
@@ -378,40 +406,22 @@ def _extract_telegram_plaintext(data: bytes, strings: list[tuple[int, str]]) -> 
     }
 
 
-def _rc4(key: str, data: bytes) -> bytes:
-    state = list(range(256))
-    j = 0
-    key_bytes = key.encode("latin-1")
-    for i in range(256):
-        j = (j + state[i] + key_bytes[i % len(key_bytes)]) & 0xFF
-        state[i], state[j] = state[j], state[i]
-    output = bytearray()
-    i = j = 0
-    for byte in data:
-        i = (i + 1) & 0xFF
-        j = (j + state[i]) & 0xFF
-        state[i], state[j] = state[j], state[i]
-        output.append(byte ^ state[(state[i] + state[j]) & 0xFF])
-    return bytes(output)
-
-
 def _extract_telegram_rc4(strings: list[tuple[int, str]], data: bytes, sections: list[tuple]) -> dict:
     """RC4 Telegram layout: token/key/chat xrefs in order; token+chat required."""
     if DARKCLOUD_MARKER_BYTES not in data:
         return {}
     hex_strings = [
-        (offset, value) for offset, value in strings if 4 <= len(value) <= 512 and len(value) % 2 == 0 and _is_ciphertext(value)
+        (offset, value) for offset, value in strings if 10 <= len(value) <= 116 and len(value) % 2 == 0 and _is_ciphertext(value)
     ]
+    token_hexes = [(offset, value) for offset, value in hex_strings if 74 <= len(value) <= 116]
+    chat_hexes = [(offset, value) for offset, value in hex_strings if 10 <= len(value) <= 42]
     keys = [(offset, value) for offset, value in strings if 6 <= len(value) <= 64 and value.isalpha()]
-    if not hex_strings or not keys:
+    if not token_hexes or not chat_hexes or not keys:
         return {}
-    refs = _ref_map(data, sections, hex_strings + keys)
+    refs = _ref_map(data, sections, token_hexes + chat_hexes + keys)
 
-    for hex_offset, cipher_hex in hex_strings:
-        try:
-            cipher = bytes.fromhex(cipher_hex)
-        except ValueError:
-            continue
+    for hex_offset, cipher_hex in token_hexes:
+        cipher = bytes.fromhex(cipher_hex)
         token_refs = refs[hex_offset]
         for key_offset, key in keys:
             if abs(hex_offset - key_offset) > 8192:
@@ -419,26 +429,23 @@ def _extract_telegram_rc4(strings: list[tuple[int, str]], data: bytes, sections:
             key_refs = refs[key_offset]
             if token_refs and key_refs and not _refs_in_order(token_refs, key_refs, 0x1000):
                 continue
-            plain = _rc4(key, cipher)
-            if len(plain) != len(cipher) or not all(32 <= byte < 127 for byte in plain):
+            key_bytes = key.encode("latin-1")
+            plain = ARC4.new(key_bytes).decrypt(cipher)
+            if not all(32 <= byte < 127 for byte in plain):
                 continue
-            try:
-                token = plain.decode("ascii")
-            except UnicodeDecodeError:
-                continue
+            token = plain.decode("ascii")
             if not TOKEN_RE.match(token):
                 continue
-            for chat_offset, chat_hex in hex_strings:
+            for chat_offset, chat_hex in chat_hexes:
                 if chat_offset == hex_offset:
                     continue
                 chat_refs = refs[chat_offset]
                 if chat_refs and key_refs and not _refs_in_order(key_refs, chat_refs, 0x1000):
                     continue
-                try:
-                    chat_plain = _rc4(key, bytes.fromhex(chat_hex))
-                    chat = chat_plain.decode("ascii")
-                except (ValueError, UnicodeDecodeError):
+                chat_plain = ARC4.new(key_bytes).decrypt(bytes.fromhex(chat_hex))
+                if not all(32 <= byte < 127 for byte in chat_plain):
                     continue
+                chat = chat_plain.decode("ascii")
                 if CHAT_RE.match(chat):
                     return {
                         "CNCs": [f"https://api.telegram.org/bot{token}/sendMessage?chat_id={chat}"],
@@ -456,7 +463,7 @@ def _extract_gate(strings: list[tuple[int, str]]) -> dict:
             continue
         if any(marker in value.lower() for marker in BENIGN_URL_MARKERS):
             continue
-        return {"CNCs": [value], "raw": {"Type": "HTTP", "Gate URL": value}, "config_url_type": "direct"}
+        return {"CNCs": [value], "raw": {"Type": "HTTP", "Gate URL": value}}
     return {}
 
 
@@ -474,11 +481,9 @@ def _merge(base: dict, extra: dict) -> dict:
     extra_type = extra_raw.pop("Type", "")
     for key, value in extra_raw.items():
         base_raw.setdefault(key, value)
-    types = [value for value in (base_type, extra_type) if value]
+    types = [t for value in (base_type, extra_type) if value for t in value.split(",") if t]
     if types:
         base_raw["Type"] = ",".join(dict.fromkeys(types))
-    if "config_url_type" in extra:
-        base["config_url_type"] = extra["config_url_type"]
     return base
 
 
@@ -492,9 +497,12 @@ def extract_config(data: bytes) -> dict:
         return {}
     if len(data) > 64 * 1024 * 1024:
         return {}
+    pe = None
     try:
         pe = pefile.PE(data=data, fast_load=True)
-        sections = _sections(pe)
+        if getattr(pe, "OPTIONAL_HEADER", None) is None or pe.OPTIONAL_HEADER.Magic != 0x10B:
+            return {}
+        sections = _sections(pe, len(data))
         strings = _wide_strings(data)
 
         blocks = _extract_code_blocks(data, sections)
@@ -515,3 +523,6 @@ def extract_config(data: bytes) -> dict:
     except Exception:
         log.debug("DarkCloud config extraction failed", exc_info=True)
         return {}
+    finally:
+        if pe is not None:
+            pe.close()
