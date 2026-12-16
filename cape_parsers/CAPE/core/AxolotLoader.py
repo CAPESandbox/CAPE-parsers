@@ -38,6 +38,10 @@ XOR_STUB_RE = re.compile(
     re.DOTALL,
 )
 
+# mov r15, imm64 / mov rbx, imm64 / mov rcx, key -- the loader patches the first two
+# and runs the XOR itself, from the key up to a bound it keeps to itself
+KEY_HEADER_RE = re.compile(rb"\x49\xbf.{8}\x48\xbb.{8}\x48\xb9(.{8})", re.DOTALL)
+
 HTTPS_PORT = 443
 MIN_PORT = 80
 
@@ -45,6 +49,7 @@ MIN_PORT = 80
 HOST_RE = re.compile(rb"\xe8(.)\x00\x00\x00([a-z0-9][a-z0-9.\-]{3,62}\.[a-z]{2,12})\x00", re.DOTALL)
 URI_RE = re.compile(rb"(/[A-Za-z0-9._~/\-]{3,120})\x00")
 INIT_URI_RE = re.compile(rb"/api/init/([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})")
+GUID_RE = re.compile(rb"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 # mov r8, port / xor r9, r9 -- WinHttpConnect's nServerPort and its reserved argument
 PORT_RE = re.compile(rb"\x49\xc7\xc0(....)\x4d\x31\xc9", re.DOTALL)
 # cmp word [rax], ".." / cmp byte [rax+2], "." -- the scan for the dead drop's marker
@@ -180,6 +185,24 @@ def parse_xor_stub(payload: bytes):
     return match.group(3), start, end
 
 
+def parse_key_header(payload: bytes):
+    """Return (key, start, end) for a payload whose XOR pass the loader runs.
+
+    The pass starts at the key itself, so the loader's first round zeroes it: a
+    zero key means the body is already plaintext. The end bound is a constant in
+    the loader, not in the payload; the plaintext data block that follows the code
+    begins with zero fill, which never survives the XOR, so its first zero run
+    marks where the encrypted code ends.
+    """
+    match = KEY_HEADER_RE.match(payload)
+    if not match or not any(match.group(1)):
+        return None
+
+    end = payload.find(b"\x00" * 8, match.end(1))
+
+    return match.group(1), match.start(1), end if end >= 0 else len(payload)
+
+
 def decrypt_body(payload: bytes):
     """Undo the payload's own 8-byte XOR pass over its body.
 
@@ -188,7 +211,15 @@ def decrypt_body(payload: bytes):
     """
     stub = parse_xor_stub(payload)
     if not stub:
-        return payload
+        header = parse_key_header(payload)
+        if not header:
+            return payload
+
+        # Leave the key itself in place so it can still be reported.
+        key, start, end = header
+        body = bytes(byte ^ key[i % len(key)] for i, byte in enumerate(payload[start:end]))
+
+        return payload[:start] + key + body[len(key):] + payload[end:]
 
     key, start, end = stub
 
@@ -232,6 +263,11 @@ def extract_network(payload: bytes):
     if init:
         config["campaign"] = init.group(1).decode()
         raw["init_uri"] = init.group(0).decode()
+    else:
+        # Later builds drop the init URI and carry the campaign GUID on its own.
+        guid = GUID_RE.search(payload)
+        if guid:
+            config["campaign"] = guid.group(0).decode()
 
     marker = MARKER_RE.search(payload)
     if marker:
@@ -244,15 +280,20 @@ def extract_network(payload: bytes):
 
 
 def extract_payload(data: bytes):
-    pe = pefile.PE(data=data, fast_load=True)
-    pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_RESOURCE"]])
     payload = b""
     alphabet = {}
 
-    for raw in iter_resources(pe, data):
-        if not looks_like_wordlist(raw):
-            continue
+    # Later builds drop the wordlist as a file of its own next to the sideloaded DLL, and
+    # decode it in place in a heap buffer, which a memory capture catches with only the
+    # alphabet at its head still reading as words.
+    if data[:2] != b"MZ" and looks_like_wordlist(data[:STREAM_PROBE_LEN]):
+        raws = [data]
+    else:
+        pe = pefile.PE(data=data, fast_load=True)
+        pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_RESOURCE"]])
+        raws = (raw for raw in iter_resources(pe, data) if looks_like_wordlist(raw))
 
+    for raw in raws:
         words = [word for word in raw.split(b"\x00") if word]
         alphabet = {word: value for value, word in enumerate(list(dict.fromkeys(words))[:256])}
 
@@ -285,7 +326,7 @@ def extract_config(data: bytes):
 
     if payload:
         config.update(extract_network(payload))
-        stub = parse_xor_stub(payload)
+        stub = parse_xor_stub(payload) or parse_key_header(payload)
         if stub:
             config["cryptokey"] = stub[0].hex()
             config["cryptokey_type"] = "XOR"
