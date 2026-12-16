@@ -18,7 +18,7 @@ import struct
 
 import pefile
 
-DESCRIPTION = "AxolotlLoader payload dumper."
+DESCRIPTION = "AxolotLoader payload dumper."
 AUTHOR = "enzok"
 
 log = logging.getLogger(__name__)
@@ -37,12 +37,10 @@ XOR_STUB_RE = re.compile(
     rb"\x49\x31\x30\x49\x83\xc0\x08\x4d\x39\xc8\x72",
     re.DOTALL,
 )
-# same stub on rax / rdx / rcx
-XOR_STUB_RAX_RE = re.compile(
-    rb"\x48\x8d\x05(....)\x48\x8d\x15(....)\x48\xb9(.{8})"
-    rb"\x48\x31\x08\x48\x83\xc0\x08\x48\x39\xd0\x72",
-    re.DOTALL,
-)
+
+# mov r15, imm64 / mov rbx, imm64 / mov rcx, key -- the loader patches the first two
+# and runs the XOR itself, from the key up to a bound it keeps to itself
+KEY_HEADER_RE = re.compile(rb"\x49\xbf.{8}\x48\xbb.{8}\x48\xb9(.{8})", re.DOTALL)
 
 HTTPS_PORT = 443
 MIN_PORT = 80
@@ -51,18 +49,11 @@ MIN_PORT = 80
 HOST_RE = re.compile(rb"\xe8(.)\x00\x00\x00([a-z0-9][a-z0-9.\-]{3,62}\.[a-z]{2,12})\x00", re.DOTALL)
 URI_RE = re.compile(rb"(/[A-Za-z0-9._~/\-]{3,120})\x00")
 INIT_URI_RE = re.compile(rb"/api/init/([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})")
-# the rax/rdx/rcx build fetches its next stage as a bitmap named by the same guid
-PAYLOAD_URI_RE = re.compile(rb"/photo/([0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})\.bmp")
+GUID_RE = re.compile(rb"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 # mov r8, port / xor r9, r9 -- WinHttpConnect's nServerPort and its reserved argument
 PORT_RE = re.compile(rb"\x49\xc7\xc0(....)\x4d\x31\xc9", re.DOTALL)
 # cmp word [rax], ".." / cmp byte [rax+2], "." -- the scan for the dead drop's marker
 MARKER_RE = re.compile(rb"\x66\x81\x38(..).{0,8}?\x80\x78\x02(.)", re.DOTALL)
-# cmp word [reg], "[[" / jne ... cmp word [rax], "]]" / jne -- the rax/rdx/rcx build's delimiter pair
-MARKER_PAIR_RE = re.compile(rb"\x66\x41?\x81[\x38-\x3f](..)\x75.{1,48}?\x66\x81\x38(..)\x75", re.DOTALL)
-# xor eax, eax / jz over the JFIF decoy -- the payload's first bytes
-PAYLOAD_HEAD_RE = re.compile(rb"\x31\xc0\x0f\x84....\xff\xd8\xff\xe0\x00\x10JFIF", re.DOTALL)
-# mov r15, base / mov rbx, kernel32 / and rsp, -16 -- the rax/rdx/rcx build's first bytes
-PAYLOAD_HEAD_RAX_RE = re.compile(rb"\x49\xbf.{8}\x48\xbb.{8}\x48\x83\xe4\xf0", re.DOTALL)
 
 
 def iter_resources(pe, data: bytes):
@@ -180,7 +171,7 @@ def parse_xor_stub(payload: bytes):
     immediate, the bounds as rip-relative leas. It sits in the payload's plaintext
     head, so it reads the same whether or not the body has been decrypted yet.
     """
-    match = XOR_STUB_RE.search(payload) or XOR_STUB_RAX_RE.search(payload)
+    match = XOR_STUB_RE.search(payload)
     if not match:
         return None
 
@@ -194,6 +185,24 @@ def parse_xor_stub(payload: bytes):
     return match.group(3), start, end
 
 
+def parse_key_header(payload: bytes):
+    """Return (key, start, end) for a payload whose XOR pass the loader runs.
+
+    The pass starts at the key itself, so the loader's first round zeroes it: a
+    zero key means the body is already plaintext. The end bound is a constant in
+    the loader, not in the payload; the plaintext data block that follows the code
+    begins with zero fill, which never survives the XOR, so its first zero run
+    marks where the encrypted code ends.
+    """
+    match = KEY_HEADER_RE.match(payload)
+    if not match or not any(match.group(1)):
+        return None
+
+    end = payload.find(b"\x00" * 8, match.end(1))
+
+    return match.group(1), match.start(1), end if end >= 0 else len(payload)
+
+
 def decrypt_body(payload: bytes):
     """Undo the payload's own 8-byte XOR pass over its body.
 
@@ -202,7 +211,15 @@ def decrypt_body(payload: bytes):
     """
     stub = parse_xor_stub(payload)
     if not stub:
-        return payload
+        header = parse_key_header(payload)
+        if not header:
+            return payload
+
+        # Leave the key itself in place so it can still be reported.
+        key, start, end = header
+        body = bytes(byte ^ key[i % len(key)] for i, byte in enumerate(payload[start:end]))
+
+        return payload[:start] + key + body[len(key):] + payload[end:]
 
     key, start, end = stub
 
@@ -234,7 +251,7 @@ def extract_network(payload: bytes):
         for (port,) in (struct.unpack("<I", match.group(1)) for match in PORT_RE.finditer(payload))
         if MIN_PORT <= port <= 0xFFFF
     ]
-    init = INIT_URI_RE.search(payload) or PAYLOAD_URI_RE.search(payload)
+    init = INIT_URI_RE.search(payload)
     drops = [match.group(1) for match in URI_RE.finditer(payload) if not init or match.group(1) != init.group(0)]
 
     if hosts and ports and drops:
@@ -245,13 +262,16 @@ def extract_network(payload: bytes):
 
     if init:
         config["campaign"] = init.group(1).decode()
-        raw["init_uri" if init.re is INIT_URI_RE else "payload_uri"] = init.group(0).decode()
+        raw["init_uri"] = init.group(0).decode()
+    else:
+        # Later builds drop the init URI and carry the campaign GUID on its own.
+        guid = GUID_RE.search(payload)
+        if guid:
+            config["campaign"] = guid.group(0).decode()
 
     marker = MARKER_RE.search(payload)
     if marker:
         raw["deaddrop_marker"] = (marker.group(1) + marker.group(2)).decode(errors="replace")
-    elif marker := MARKER_PAIR_RE.search(payload):
-        raw["deaddrop_marker"] = (marker.group(1) + b"..." + marker.group(2)).decode(errors="replace")
 
     if raw:
         config["raw"] = raw
@@ -259,43 +279,21 @@ def extract_network(payload: bytes):
     return config
 
 
-def carve_payload(data: bytes):
-    """Return the payload found by its head in a memory dump or a raw shellcode buffer.
-
-    The XOR stub's end bound is where the payload ends, so whatever follows it (the
-    rest of the allocation or of the module image) is dropped.
-    """
-    head = PAYLOAD_HEAD_RE.search(data) or PAYLOAD_HEAD_RAX_RE.search(data)
-    if not head:
-        return b""
-
-    payload = data[head.start():]
-    stub = parse_xor_stub(payload)
-
-    return payload[: stub[2]] if stub else payload
-
-
 def extract_payload(data: bytes):
-    if data[:2] != b"MZ":
-        payload = carve_payload(data)
-
-        # Some builds drop the wordlist next to the loader as a file of its own.
-        if not payload and looks_like_wordlist(data):
-            decoded = decode_payload([word for word in data.split(b"\x00") if word])
-            if parse_xor_stub(decoded):
-                payload = decoded
-
-        return decrypt_body(payload)
-
-    pe = pefile.PE(data=data, fast_load=True)
-    pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_RESOURCE"]])
     payload = b""
     alphabet = {}
 
-    for raw in iter_resources(pe, data):
-        if not looks_like_wordlist(raw):
-            continue
+    # Later builds drop the wordlist as a file of its own next to the sideloaded DLL, and
+    # decode it in place in a heap buffer, which a memory capture catches with only the
+    # alphabet at its head still reading as words.
+    if data[:2] != b"MZ" and looks_like_wordlist(data[:STREAM_PROBE_LEN]):
+        raws = [data]
+    else:
+        pe = pefile.PE(data=data, fast_load=True)
+        pe.parse_data_directories(directories=[pefile.DIRECTORY_ENTRY["IMAGE_DIRECTORY_ENTRY_RESOURCE"]])
+        raws = (raw for raw in iter_resources(pe, data) if looks_like_wordlist(raw))
 
+    for raw in raws:
         words = [word for word in raw.split(b"\x00") if word]
         alphabet = {word: value for value, word in enumerate(list(dict.fromkeys(words))[:256])}
 
@@ -314,10 +312,6 @@ def extract_payload(data: bytes):
     if not payload and alphabet:
         payload = decode_section_stream(alphabet, data)
 
-    # In a dump taken after the loader ran, the stream has already been decoded in place.
-    if not payload:
-        payload = carve_payload(data)
-
     return decrypt_body(payload)
 
 
@@ -332,7 +326,7 @@ def extract_config(data: bytes):
 
     if payload:
         config.update(extract_network(payload))
-        stub = parse_xor_stub(payload)
+        stub = parse_xor_stub(payload) or parse_key_header(payload)
         if stub:
             config["cryptokey"] = stub[0].hex()
             config["cryptokey_type"] = "XOR"
