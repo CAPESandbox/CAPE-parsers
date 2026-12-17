@@ -4,19 +4,41 @@ import sys
 from contextlib import suppress
 
 import dnfile
+import pefile
 
 
 class Parser:
     def __init__(self, data: bytes):
         self.dotnet_file = dnfile.dnPE(data=data)
 
+    def has_dotnet_metadata(self) -> bool:
+        net = getattr(self.dotnet_file, "net", None)
+        if net is None or net.mdtables is None or net.user_strings is None:
+            return False
+        return getattr(net.mdtables, "Field", None) is not None
+
     # ex: 72 9F 00 00 70 ldstr foo, the index is what comes after 0x72 opcode -> 0x9F
     def get_user_string_from_index(self, index):
-        return self.dotnet_file.net.user_strings.get(index).value
+        net = getattr(self.dotnet_file, "net", None)
+        if net is None or net.user_strings is None:
+            return None
+        try:
+            entry = net.user_strings.get(index)
+        except (IndexError, ValueError, UnicodeDecodeError):
+            return None
+        return entry.value if entry is not None else None
 
     # in little-endian token is: 12 00 00 04 (0x40000012), where 0x04 is field table index, and 0x12 is the field index
     def get_field_name_from_index(self, index):
-        return self.dotnet_file.net.mdtables.Field.get_with_row_index(index).Name
+        net = getattr(self.dotnet_file, "net", None)
+        field_table = getattr(net.mdtables, "Field", None) if (net is not None and net.mdtables is not None) else None
+        if field_table is None or index < 1:
+            return None
+        try:
+            row = field_table.get_with_row_index(index)
+        except (IndexError, KeyError, ValueError):
+            return None
+        return row.Name if row is not None else None
 
     def close(self):
         self.dotnet_file.close()
@@ -92,9 +114,11 @@ def get_config_dict(parser, data):
             field_index = int.from_bytes(match[1], "little")
 
             # get each string variable name and value
-            field_name = parser.get_field_name_from_index(field_index).__str__()
-            field_value = parser.get_user_string_from_index(string_index).__str__()
-            config_dict[field_name] = field_value
+            field_name = parser.get_field_name_from_index(field_index)
+            field_value = parser.get_user_string_from_index(string_index)
+            if field_name is None or field_value is None:
+                continue
+            config_dict[str(field_name)] = str(field_value)
 
         return config_dict
 
@@ -171,20 +195,32 @@ def get_clean_config(config_dict):
 
 def extract_config(data):
     conf = {}
-    dotnet_file_parser = Parser(data=data)
-    config_dict = get_config_dict(dotnet_file_parser, data)
-    config = get_clean_config(config_dict)
-    if config:
-        if config.get("domain") and config.get("port"):
-            conf["CNCs"] = [f"tcp://{config['domain']}:{config['port']}"]
+    try:
+        dotnet_file_parser = Parser(data=data)
+    except pefile.PEFormatError:
+        return conf
 
-        if config.get("campaign_id"):
-            conf["campaign"] = config["campaign_id"]
+    try:
+        if not dotnet_file_parser.has_dotnet_metadata():
+            return conf
 
-        if config.get("version"):
-            conf["version"] = config["version"]
+        config_dict = get_config_dict(dotnet_file_parser, data)
+        if not config_dict:
+            return conf
 
-    dotnet_file_parser.close()
+        config = get_clean_config(config_dict)
+        if config:
+            if config.get("domain") and config.get("port"):
+                conf["CNCs"] = [f"tcp://{config['domain']}:{config['port']}"]
+
+            if config.get("campaign_id"):
+                conf["campaign"] = config["campaign_id"]
+
+            if config.get("version"):
+                conf["version"] = config["version"]
+    finally:
+        dotnet_file_parser.close()
+
     return conf
 
 
