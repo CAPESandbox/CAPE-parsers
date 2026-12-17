@@ -1,8 +1,9 @@
 import hashlib
 import os
+import struct
 import pytest
 
-from cape_parsers.CAPE.core.AxolotLoader import decode_payload, decrypt_body, extract_config
+from cape_parsers.CAPE.core.AxolotLoader import decode_payload, decrypt_body, extract_config, extract_network
 
 SAMPLE_PATH = "tests/data/malware/906035b6092b2ce1290c566f590e88f1b960b25c6d987f46a3d99cca5b05ee9d"
 
@@ -84,3 +85,26 @@ def test_axolotloader_loader_buffer_dump(path, cnc, campaign, key, payload_sha25
     conf = extract_config(blob[:start] + stage + blob[start + len(stage):])
     conf["dump_files"]["payload"] = hashlib.sha256(conf["dump_files"]["payload"]).hexdigest()
     assert conf == wordlist_config(cnc, campaign, key, payload_sha256)
+
+
+WININET_CONFIG = {
+    "CNCs": ["https://bloganimals.com:443/api/init/34c17f3b-af3e-466d-b4f5-8d77462ec9a6"],
+    "campaign": "34c17f3b-af3e-466d-b4f5-8d77462ec9a6",
+    "raw": {"init_uri": "/api/init/34c17f3b-af3e-466d-b4f5-8d77462ec9a6"},
+}
+
+
+def test_axolotloader_wininet_config_block():
+    """WinINet builds: host, NUL padding, the port as a qword, then the init URI."""
+    block = b"bloganimals.com\x00" + struct.pack("<Q", 443) + b"/api/init/34c17f3b-af3e-466d-b4f5-8d77462ec9a6\x00"
+    assert extract_network(b"WinExec\x00" + b"\x00" * 8 + block) == WININET_CONFIG
+
+
+# The plain-PE final stage of a WinINet build, dumped by CAPE as its own payload
+WININET_SAMPLE_PATH = "tests/data/malware/a593ae6cf2e3c1f5e20094963ec50fc619cf3a1fd8d773371aa4982d9b88864c"
+
+
+@pytest.mark.skipif(not os.path.exists(WININET_SAMPLE_PATH), reason="Missed file")
+def test_axolotloader_wininet_payload():
+    with open(WININET_SAMPLE_PATH, "rb") as data:
+        assert extract_config(data.read()) == WININET_CONFIG

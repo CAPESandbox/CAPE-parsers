@@ -54,6 +54,12 @@ GUID_RE = re.compile(rb"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
 PORT_RE = re.compile(rb"\x49\xc7\xc0(....)\x4d\x31\xc9", re.DOTALL)
 # cmp word [rax], ".." / cmp byte [rax+2], "." -- the scan for the dead drop's marker
 MARKER_RE = re.compile(rb"\x66\x81\x38(..).{0,8}?\x80\x78\x02(.)", re.DOTALL)
+# WinINet builds keep the endpoint as a data block: host, NUL padding, the port as a qword,
+# then the init URI
+CONFIG_BLOCK_RE = re.compile(
+    rb"([a-z0-9][a-z0-9.\-]{3,62}\.[a-z]{2,12})\x00+(..)\x00{6}(/api/init/[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12})\x00",
+    re.DOTALL,
+)
 
 
 def iter_resources(pe, data: bytes):
@@ -241,6 +247,12 @@ def extract_network(payload: bytes):
     """
     config = {}
 
+    block = CONFIG_BLOCK_RE.search(payload)
+    if block:
+        port = struct.unpack("<H", block.group(2))[0]
+        scheme = "https" if port == HTTPS_PORT else "http"
+        config["CNCs"] = ["%s://%s:%d%s" % (scheme, block.group(1).decode(), port, block.group(3).decode())]
+
     hosts = [
         match.group(2)
         for match in HOST_RE.finditer(payload)
@@ -254,7 +266,7 @@ def extract_network(payload: bytes):
     init = INIT_URI_RE.search(payload)
     drops = [match.group(1) for match in URI_RE.finditer(payload) if not init or match.group(1) != init.group(0)]
 
-    if hosts and ports and drops:
+    if hosts and ports and drops and "CNCs" not in config:
         scheme = "https" if ports[0] == HTTPS_PORT else "http"
         config["CNCs"] = ["%s://%s:%d%s" % (scheme, hosts[0].decode(), ports[0], drops[0].decode())]
 
@@ -332,6 +344,9 @@ def extract_config(data: bytes):
             config["cryptokey_type"] = "XOR"
 
         config["dump_files"] = {"payload": payload}
+    else:
+        # The WinINet build's final stage is a plain PE that CAPE dumps on its own.
+        config.update(extract_network(data))
     return config
 
 
